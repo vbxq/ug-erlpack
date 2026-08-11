@@ -341,7 +341,11 @@ fn decode_large_tuple(reader: &mut Reader, depth: u32) -> Result<Term, DecodeErr
     decode_tuple_elements(reader, arity, depth)
 }
 
-fn decode_tuple_elements(reader: &mut Reader, arity: usize, depth: u32) -> Result<Term, DecodeError> {
+fn decode_tuple_elements(
+    reader: &mut Reader,
+    arity: usize,
+    depth: u32,
+) -> Result<Term, DecodeError> {
     let cap = arity.min(reader.remaining());
     let mut elems = Vec::with_capacity(cap);
     for _ in 0..arity {
