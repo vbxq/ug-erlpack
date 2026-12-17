@@ -1,4 +1,9 @@
-#![allow(unsafe_code, clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss)]
+#![allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -64,8 +69,10 @@ fn framed(inner: &[u8]) -> Term {
 fn canonical(term: Term) -> Term {
     match term {
         Term::Map(entries) => {
-            let mut entries: Vec<(Term, Term)> =
-                entries.into_iter().map(|(k, v)| (canonical(k), canonical(v))).collect();
+            let mut entries: Vec<(Term, Term)> = entries
+                .into_iter()
+                .map(|(k, v)| (canonical(k), canonical(v)))
+                .collect();
             entries.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
             Term::Map(entries)
         }
@@ -78,11 +85,36 @@ fn canonical(term: Term) -> Term {
 #[test]
 fn numbers_take_the_tags_of_encode_value_at_every_boundary() {
     let cases = [
-        "0", "1", "255", "256", "-1", "-255", "-256", "2147483647", "2147483648", "-2147483648",
-        "-2147483649", "4294967295", "4294967296", "9007199254740993", "9223372036854775807",
-        "9223372036854775808", "18446744073709551615", "-9223372036854775808",
-        "18446744073709551616", "1.0", "-0.0", "-0", "0.5", "1e3", "1E-7", "123456789.123456789",
-        "1.7976931348623157e308", "5e-324", "1e19", "-1e19",
+        "0",
+        "1",
+        "255",
+        "256",
+        "-1",
+        "-255",
+        "-256",
+        "2147483647",
+        "2147483648",
+        "-2147483648",
+        "-2147483649",
+        "4294967295",
+        "4294967296",
+        "9007199254740993",
+        "9223372036854775807",
+        "9223372036854775808",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "18446744073709551616",
+        "1.0",
+        "-0.0",
+        "-0",
+        "0.5",
+        "1e3",
+        "1E-7",
+        "123456789.123456789",
+        "1.7976931348623157e308",
+        "5e-324",
+        "1e19",
+        "-1e19",
     ];
     for case in cases {
         assert_same_bytes(case.as_bytes());
@@ -94,7 +126,9 @@ fn snowflakes_stay_binaries_and_numeric_ids_stay_big_integers() {
     let json = br#"{"id":"1285515828145422338","n":1285515828145422338}"#;
     assert_same_bytes(json);
     let term = framed(&json_to_etf(json).expect("transcodes"));
-    let Term::Map(entries) = term else { panic!("map") };
+    let Term::Map(entries) = term else {
+        panic!("map")
+    };
     assert_eq!(entries[0].1, Term::Binary(b"1285515828145422338".to_vec()));
     assert!(matches!(entries[1].1, Term::Big { sign: false, .. }));
 }
@@ -117,8 +151,16 @@ fn null_true_false_are_atoms_and_absent_keys_stay_absent() {
 #[test]
 fn empty_containers_strings_with_escapes_and_whitespace() {
     for json in [
-        "[]", "{}", "[[]]", "{\"a\":{}}", "[{},[],null]", "\"\"", "\"a\\\"b\\\\c\\n\\u00e9\\ud83d\\ude00\"",
-        " { \"\\u0041\" : \"x\" , \"k\" : [ 1 , 2 ] } ", "\"日本語\"", "[1,[2,[3,[4,[5]]]]]",
+        "[]",
+        "{}",
+        "[[]]",
+        "{\"a\":{}}",
+        "[{},[],null]",
+        "\"\"",
+        "\"a\\\"b\\\\c\\n\\u00e9\\ud83d\\ude00\"",
+        " { \"\\u0041\" : \"x\" , \"k\" : [ 1 , 2 ] } ",
+        "\"日本語\"",
+        "[1,[2,[3,[4,[5]]]]]",
     ] {
         assert_same_bytes(json.as_bytes());
     }
@@ -128,14 +170,26 @@ fn empty_containers_strings_with_escapes_and_whitespace() {
 fn key_order_of_the_text_is_kept_and_terms_match_the_value_path() {
     let json = br#"{"z":1,"a":{"y":[1,{"q":2,"b":3}],"c":null},"m":"x"}"#;
     let streamed = framed(&json_to_etf(json).expect("transcodes"));
-    let Term::Map(entries) = &streamed else { panic!("map") };
+    let Term::Map(entries) = &streamed else {
+        panic!("map")
+    };
     assert_eq!(entries[0].0, Term::Binary(b"z".to_vec()));
     assert_eq!(canonical(streamed), canonical(framed(&through_value(json))));
 }
 
 #[test]
 fn invalid_or_trailing_input_is_an_error() {
-    for bad in ["", "{", "[1,]", "{\"a\"}", "1 2", "nul", "{\"a\":1}x", "\"\\q\"", "1e400"] {
+    for bad in [
+        "",
+        "{",
+        "[1,]",
+        "{\"a\"}",
+        "1 2",
+        "nul",
+        "{\"a\":1}x",
+        "\"\\q\"",
+        "1e400",
+    ] {
         assert!(json_to_etf(bad.as_bytes()).is_err(), "accepted {bad:?}");
     }
 }
@@ -182,14 +236,30 @@ impl Rng {
 }
 
 const EDGES: [i64; 14] = [
-    0, 1, 255, 256, -1, -256, i32::MAX as i64, i32::MAX as i64 + 1, i32::MIN as i64,
-    i32::MIN as i64 - 1, i64::MAX, i64::MIN, 1 << 53, -(1 << 53),
+    0,
+    1,
+    255,
+    256,
+    -1,
+    -256,
+    i32::MAX as i64,
+    i32::MAX as i64 + 1,
+    i32::MIN as i64,
+    i32::MIN as i64 - 1,
+    i64::MAX,
+    i64::MIN,
+    1 << 53,
+    -(1 << 53),
 ];
 
 fn random_string(rng: &mut Rng) -> String {
-    let alphabet = ['a', 'Z', '0', ' ', '"', '\\', '\n', '\t', '\u{1}', 'é', '日', '😀', '/', '\u{7f}'];
+    let alphabet = [
+        'a', 'Z', '0', ' ', '"', '\\', '\n', '\t', '\u{1}', 'é', '日', '😀', '/', '\u{7f}',
+    ];
     let len = rng.below(12);
-    (0..len).map(|_| alphabet[rng.below(alphabet.len() as u64) as usize]).collect()
+    (0..len)
+        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+        .collect()
 }
 
 fn random_number(rng: &mut Rng) -> Number {
@@ -210,7 +280,11 @@ fn random_value(rng: &mut Rng, depth: u32) -> Value {
         1 => Value::Bool(rng.below(2) == 0),
         2 => Value::Number(random_number(rng)),
         3 | 4 => Value::String(random_string(rng)),
-        5 => Value::Array((0..rng.below(6)).map(|_| random_value(rng, depth + 1)).collect()),
+        5 => Value::Array(
+            (0..rng.below(6))
+                .map(|_| random_value(rng, depth + 1))
+                .collect(),
+        ),
         _ => {
             let mut map = Map::new();
             for _ in 0..rng.below(6) {

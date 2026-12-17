@@ -65,7 +65,10 @@ fn put_i32(v: i32, out: &mut Vec<u8>) {
 
 fn put_big(sign: u8, magnitude: u64, out: &mut Vec<u8>) {
     let bytes = magnitude.to_le_bytes();
-    let len = bytes.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+    let len = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |last| last + 1);
     out.push(SMALL_BIG_EXT);
     out.push(u8::try_from(len).unwrap_or(8));
     out.push(sign);
