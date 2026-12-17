@@ -162,12 +162,92 @@ impl<'de> Visitor<'de> for Any<'_> {
         let start = self.0.len();
         self.0.push(MAP_EXT);
         self.0.extend_from_slice(&[0; 4]);
-        let mut count = 0usize;
-        while map.next_key_seed(Key(&mut *self.0))?.is_some() {
+        let mut keys = Keys::default();
+        loop {
+            let key_at = self.0.len();
+            if map.next_key_seed(Key(&mut *self.0))?.is_none() {
+                break;
+            }
+            let earlier = keys.find(self.0, key_at);
             map.next_value_seed(Any(&mut *self.0))?;
-            count += 1;
+            match earlier {
+                Some(index) => keys.replace_value(self.0, index, key_at),
+                None => keys.push(key_at),
+            }
         }
-        patch_count(self.0, start + 1, count)
+        patch_count(self.0, start + 1, keys.len)
+    }
+}
+
+const INLINE_KEYS: usize = 32;
+
+// the offsets of a map's keys in the output; a map of more keys than the inline slots spills to the heap
+#[derive(Default)]
+struct Keys {
+    inline: [usize; INLINE_KEYS],
+    spill: Vec<usize>,
+    len: usize,
+    // one bit per key length and edge bytes: a key whose bit is clear was not seen, with no compare
+    seen: u64,
+}
+
+fn key_bytes(out: &[u8], at: usize) -> &[u8] {
+    let len = u32::from_be_bytes([out[at + 1], out[at + 2], out[at + 3], out[at + 4]]) as usize;
+    &out[at + 5..at + 5 + len]
+}
+
+fn key_bit(key: &[u8]) -> u64 {
+    let edge = key.first().copied().unwrap_or(0) ^ key.last().copied().unwrap_or(0).rotate_left(3);
+    1u64 << ((key.len() as u64).wrapping_mul(7).wrapping_add(u64::from(edge)) % 64)
+}
+
+impl Keys {
+    fn at(&self, index: usize) -> usize {
+        if index < INLINE_KEYS { self.inline[index] } else { self.spill[index - INLINE_KEYS] }
+    }
+
+    fn set(&mut self, index: usize, offset: usize) {
+        if index < INLINE_KEYS {
+            self.inline[index] = offset;
+        } else {
+            self.spill[index - INLINE_KEYS] = offset;
+        }
+    }
+
+    fn push(&mut self, offset: usize) {
+        if self.len < INLINE_KEYS {
+            self.inline[self.len] = offset;
+        } else {
+            self.spill.push(offset);
+        }
+        self.len += 1;
+    }
+
+    // json keeps the last value of a repeated key, as `JSON.parse` and serde_json's value do
+    fn find(&mut self, out: &[u8], key_at: usize) -> Option<usize> {
+        let key = key_bytes(out, key_at);
+        let bit = key_bit(key);
+        let maybe = self.seen & bit != 0;
+        self.seen |= bit;
+        if !maybe {
+            return None;
+        }
+        (0..self.len).find(|&index| key_bytes(out, self.at(index)) == key)
+    }
+
+    // the repeated entry is cut off the end and its value takes the place of the first one's
+    fn replace_value(&mut self, out: &mut Vec<u8>, index: usize, key_at: usize) {
+        let value_at = key_at + 5 + key_bytes(out, key_at).len();
+        let value = out.split_off(value_at);
+        out.truncate(key_at);
+        let first_value = self.at(index) + 5 + key_bytes(out, self.at(index)).len();
+        let first_end = if index + 1 < self.len { self.at(index + 1) } else { out.len() };
+        let shift = value.len().wrapping_sub(first_end - first_value);
+        out.splice(first_value..first_end, value);
+        for later in index + 1..self.len {
+            let offset = self.at(later).wrapping_add(shift);
+            self.set(later, offset);
+        }
     }
 }
 

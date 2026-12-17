@@ -7,6 +7,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::fmt::Write;
 
 use serde_json::{Map, Number, Value, json};
 use ug_erlpack::{Term, decode, encode_value_into, json_to_etf, json_to_etf_into};
@@ -175,6 +176,44 @@ fn key_order_of_the_text_is_kept_and_terms_match_the_value_path() {
     };
     assert_eq!(entries[0].0, Term::Binary(b"z".to_vec()));
     assert_eq!(canonical(streamed), canonical(framed(&through_value(json))));
+}
+
+#[test]
+fn a_repeated_key_gives_one_entry_with_the_last_value_in_the_first_place() {
+    assert_same_bytes(br#"{"a":1,"a":2}"#);
+    let json = br#"{"a":1,"b":{"x":[1,2],"y":0,"x":{"q":"long value"}},"c":null,"a":"last","b":7,"b":8}"#;
+    let streamed = framed(&json_to_etf(json).expect("transcodes"));
+    let Term::Map(entries) = &streamed else {
+        panic!("map")
+    };
+    let keys: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            Term::Binary(b"a".to_vec()),
+            Term::Binary(b"b".to_vec()),
+            Term::Binary(b"c".to_vec())
+        ]
+    );
+    assert_eq!(canonical(streamed), canonical(framed(&through_value(json))));
+}
+
+#[test]
+fn a_map_past_the_inline_key_slots_still_keeps_one_entry_per_key() {
+    let mut text = String::from("{");
+    for i in 0..80 {
+        write!(text, "\"k{i}\":{i},").expect("write");
+    }
+    for i in (0..80).step_by(7) {
+        write!(text, "\"k{i}\":\"again {i}\",").expect("write");
+    }
+    text.push_str("\"k79\":[1,{\"z\":1,\"z\":2}]}");
+    let streamed = framed(&json_to_etf(text.as_bytes()).expect("transcodes"));
+    let Term::Map(entries) = &streamed else {
+        panic!("map")
+    };
+    assert_eq!(entries.len(), 80);
+    assert_eq!(canonical(streamed), canonical(framed(&through_value(text.as_bytes()))));
 }
 
 #[test]
