@@ -6,12 +6,13 @@ description = "ETF (Erlang External Term Format) codec compatible with discord/e
 
 [features]
 default = ["convert-json"]
-convert-json = ["dep:serde_json"]
+convert-json = ["dep:serde_json", "dep:serde"]
 splice = []
 
 [dependencies]
 thiserror = { workspace = true }
 serde_json = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

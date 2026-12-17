@@ -12,6 +12,9 @@ pub mod convert;
 #[cfg(feature = "splice")]
 pub mod splice;
 
+#[cfg(feature = "convert-json")]
+pub mod transcode;
+
 pub use decode::{DecodeConfig, DecodeError, decode, decode_with};
 pub use encode::{EncodeError, encode};
 pub use term::Term;
@@ -21,3 +24,6 @@ pub use convert::{ConvertError, encode_value, encode_value_into, from_value, to_
 
 #[cfg(feature = "splice")]
 pub use splice::{SplicedValue, splice_map};
+
+#[cfg(feature = "convert-json")]
+pub use transcode::{TranscodeError, json_to_etf, json_to_etf_into};
