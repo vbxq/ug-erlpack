@@ -1,25 +1,32 @@
-use std::string::FromUtf8Error;
+use core::str::Utf8Error;
 
 use serde_json::{Number, Value};
 use thiserror::Error;
 
+use crate::decode::{DecodeConfig, DecodeError, Sink, decode_root_exact};
 use crate::encode::{
     BINARY_EXT, EncodeError, INTEGER_EXT, LIST_EXT, MAP_EXT, NEW_FLOAT_EXT, NIL_EXT,
     SMALL_ATOM_EXT, SMALL_BIG_EXT, SMALL_INTEGER_EXT, VERSION_BYTE,
 };
 use crate::term::Term;
 
+const MAX_BIG_BYTES: usize = 8;
+
 #[derive(Debug, Error)]
 pub enum ConvertError {
     #[error("Term::Binary payload was not valid UTF-8: {source}")]
     BinaryInvalidUtf8 {
         #[source]
-        source: FromUtf8Error,
+        source: Utf8Error,
     },
     #[error("Term::Map key was not a string-shaped term (kind: {key_kind})")]
     NonStringMapKey { key_kind: &'static str },
+    #[error("Term::Map repeats a key")]
+    DuplicateMapKey,
     #[error("Term::Float was non-finite and cannot be expressed as JSON Number")]
     NonFiniteFloat,
+    #[error("Term::Big has {digit_count} significant bytes, more than 8")]
+    BigTooLarge { digit_count: usize },
 }
 
 impl ConvertError {
@@ -27,17 +34,118 @@ impl ConvertError {
         match self {
             Self::BinaryInvalidUtf8 { .. } => "binary_invalid_utf8",
             Self::NonStringMapKey { .. } => "non_string_map_key",
+            Self::DuplicateMapKey => "duplicate_map_key",
             Self::NonFiniteFloat => "non_finite_float",
+            Self::BigTooLarge { .. } => "big_too_large",
         }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DecodeValueError {
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Convert(#[from] ConvertError),
+}
+
+impl DecodeValueError {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Decode(e) => e.kind_str(),
+            Self::Convert(e) => e.kind_str(),
+        }
+    }
+}
+
+pub fn decode_value(bytes: &[u8]) -> Result<Value, DecodeValueError> {
+    decode_value_with(bytes, &DecodeConfig::default())
+}
+
+pub fn decode_value_with(bytes: &[u8], cfg: &DecodeConfig) -> Result<Value, DecodeValueError> {
+    decode_root_exact::<ValueSink>(bytes, cfg)
+}
+
+struct ValueSink;
+
+impl Sink for ValueSink {
+    type Out = Value;
+    type Map = serde_json::Map<String, Value>;
+    type Error = DecodeValueError;
+
+    fn integer(n: i32) -> Value {
+        Value::Number(Number::from(n))
+    }
+    fn float(f: f64) -> Result<Value, DecodeValueError> {
+        Ok(float_to_value(f)?)
+    }
+    fn atom(name: String) -> Value {
+        match name.as_str() {
+            "nil" | "null" => Value::Null,
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(name),
+        }
+    }
+    fn big(sign: bool, digits: &[u8]) -> Result<Value, DecodeValueError> {
+        Ok(big_to_value(sign, digits)?)
+    }
+    fn binary(bytes: &[u8]) -> Result<Value, DecodeValueError> {
+        Ok(binary_to_value(bytes)?)
+    }
+    fn tuple(elems: Vec<Value>) -> Value {
+        Value::Array(elems)
+    }
+    fn list(elems: Vec<Value>) -> Value {
+        Value::Array(elems)
+    }
+    fn map_begin(_capacity: usize) -> Self::Map {
+        serde_json::Map::new()
+    }
+    fn map_insert(map: &mut Self::Map, key: Value, value: Value) -> Result<(), DecodeValueError> {
+        let Value::String(key) = key else {
+            return Err(ConvertError::NonStringMapKey {
+                key_kind: value_kind_str(&key),
+            }
+            .into());
+        };
+        insert_unique(map, key, value)?;
+        Ok(())
+    }
+    fn map_end(map: Self::Map) -> Value {
+        Value::Object(map)
+    }
+}
+
+fn value_kind_str(v: &Value) -> &'static str {
+    match v {
+        Value::Null | Value::Bool(_) | Value::String(_) => "atom",
+        Value::Number(_) => "number",
+        Value::Array(_) => "list",
+        Value::Object(_) => "map",
+    }
+}
+
+fn insert_unique(
+    map: &mut serde_json::Map<String, Value>,
+    key: String,
+    value: Value,
+) -> Result<(), ConvertError> {
+    match map.entry(key) {
+        serde_json::map::Entry::Vacant(slot) => {
+            slot.insert(value);
+            Ok(())
+        }
+        serde_json::map::Entry::Occupied(_) => Err(ConvertError::DuplicateMapKey),
     }
 }
 
 pub fn to_value(term: &Term) -> Result<Value, ConvertError> {
     match term {
-        Term::Atom(s) => Ok(atom_to_value(s)),
+        Term::Atom(s) => Ok(ValueSink::atom(s.clone())),
         Term::Integer(n) => Ok(Value::Number(Number::from(*n))),
         Term::Float(f) => float_to_value(*f),
-        Term::Big { sign, digits } => Ok(big_to_value(*sign, digits)),
+        Term::Big { sign, digits } => big_to_value(*sign, digits),
         Term::Binary(bytes) => binary_to_value(bytes),
         Term::Tuple(elems) | Term::List(elems) => sequence_to_value(elems),
         Term::Map(entries) => map_to_value(entries),
@@ -60,15 +168,6 @@ pub fn from_value(value: &Value) -> Term {
     }
 }
 
-fn atom_to_value(s: &str) -> Value {
-    match s {
-        "nil" | "null" => Value::Null,
-        "true" => Value::Bool(true),
-        "false" => Value::Bool(false),
-        other => Value::String(other.to_string()),
-    }
-}
-
 fn float_to_value(f: f64) -> Result<Value, ConvertError> {
     Number::from_f64(f)
         .map(Value::Number)
@@ -76,8 +175,8 @@ fn float_to_value(f: f64) -> Result<Value, ConvertError> {
 }
 
 fn binary_to_value(bytes: &[u8]) -> Result<Value, ConvertError> {
-    String::from_utf8(bytes.to_vec())
-        .map(Value::String)
+    core::str::from_utf8(bytes)
+        .map(|s| Value::String(s.to_owned()))
         .map_err(|source| ConvertError::BinaryInvalidUtf8 { source })
 }
 
@@ -92,9 +191,10 @@ fn sequence_to_value(elems: &[Term]) -> Result<Value, ConvertError> {
 fn map_to_value(entries: &[(Term, Term)]) -> Result<Value, ConvertError> {
     let mut obj = serde_json::Map::new();
     for (k, v) in entries {
-        let key_str = match k {
-            Term::Binary(bytes) => String::from_utf8(bytes.clone())
-                .map_err(|source| ConvertError::BinaryInvalidUtf8 { source })?,
+        let key = match k {
+            Term::Binary(bytes) => core::str::from_utf8(bytes)
+                .map_err(|source| ConvertError::BinaryInvalidUtf8 { source })?
+                .to_owned(),
             Term::Atom(s) if !is_sentinel_atom(s) => s.clone(),
             other => {
                 return Err(ConvertError::NonStringMapKey {
@@ -102,8 +202,7 @@ fn map_to_value(entries: &[(Term, Term)]) -> Result<Value, ConvertError> {
                 });
             }
         };
-        let value = to_value(v)?;
-        obj.insert(key_str, value);
+        insert_unique(&mut obj, key, to_value(v)?)?;
     }
     Ok(Value::Object(obj))
 }
@@ -125,51 +224,27 @@ fn term_kind_str(t: &Term) -> &'static str {
     }
 }
 
-fn big_to_value(sign: bool, digits: &[u8]) -> Value {
-    if digits.len() <= 8 {
-        let mut magnitude: u64 = 0;
-        for (i, &byte) in digits.iter().enumerate() {
-            magnitude |= u64::from(byte) << (i * 8);
-        }
-        if !sign {
-            return Value::Number(Number::from(magnitude));
-        }
-        if magnitude < (1u64 << 63) {
-            let m_i64 = i64::try_from(magnitude).expect("magnitude < 2^63 fits in i64");
-            return Value::Number(Number::from(-m_i64));
-        }
-        if magnitude == (1u64 << 63) {
-            return Value::Number(Number::from(i64::MIN));
-        }
+fn big_to_value(sign: bool, digits: &[u8]) -> Result<Value, ConvertError> {
+    let significant = digits.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    if significant > MAX_BIG_BYTES {
+        return Err(ConvertError::BigTooLarge {
+            digit_count: significant,
+        });
     }
-    Value::String(big_to_decimal_string(sign, digits))
-}
-
-fn big_to_decimal_string(sign: bool, digits: &[u8]) -> String {
-    if digits.iter().all(|&b| b == 0) {
-        return "0".to_string();
+    let mut magnitude: u64 = 0;
+    for (i, &byte) in digits[..significant].iter().enumerate() {
+        magnitude |= u64::from(byte) << (i * 8);
     }
-    let mut work: Vec<u8> = digits.to_vec();
-    let mut decimal_digits: Vec<u8> = Vec::new();
-    while work.iter().any(|&b| b != 0) {
-        let mut remainder: u16 = 0;
-        for byte in work.iter_mut().rev() {
-            let current = remainder * 256 + u16::from(*byte);
-            *byte = u8::try_from(current / 10).expect("current / 10 <= 255");
-            remainder = current % 10;
-        }
-        let digit = u8::try_from(remainder).expect("remainder < 10 fits in u8");
-        decimal_digits.push(b'0' + digit);
+    if !sign {
+        return Ok(Value::Number(Number::from(magnitude)));
     }
-    decimal_digits.reverse();
-    let mut s = String::new();
-    if sign {
-        s.push('-');
+    if let Ok(m) = i64::try_from(magnitude) {
+        return Ok(Value::Number(Number::from(-m)));
     }
-    for &d in &decimal_digits {
-        s.push(char::from(d));
+    if magnitude == 1u64 << 63 {
+        return Ok(Value::Number(Number::from(i64::MIN)));
     }
-    s
+    Ok(Value::String(format!("-{magnitude}")))
 }
 
 fn number_to_term(n: &Number) -> Term {

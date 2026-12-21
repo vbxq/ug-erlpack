@@ -206,3 +206,14 @@ fn splice_into_upstream_fixtures() {
         dir.display()
     );
 }
+
+#[test]
+fn spliced_value_matches_pre_encoded_bytes() {
+    let d = serde_json::json!({"guilds": [1, 2, 3], "user": {"id": "42"}});
+    let mut pre = Vec::new();
+    ug_erlpack::encode_value_into(&d, &mut pre).expect("encode");
+    let key = || Term::Binary(b"d".to_vec());
+    let a = splice_map(&[(key(), SplicedValue::PreEncoded(&pre))]).expect("splice");
+    let b = splice_map(&[(key(), SplicedValue::Value(&d))]).expect("splice");
+    assert_eq!(a, b);
+}

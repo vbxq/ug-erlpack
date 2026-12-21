@@ -34,8 +34,10 @@ const ATOM_UTF8_EXT: u8 = 118;
 const SMALL_ATOM_UTF8_EXT: u8 = 119;
 const VERSION_BYTE: u8 = 131;
 
-const DEFAULT_BIG_DIGIT_CEILING: u32 = 64;
+const DEFAULT_BIG_DIGIT_CEILING: u32 = 8;
 const DEFAULT_MAX_DEPTH: u32 = 32;
+pub const MAX_DEPTH_LIMIT: u32 = 128;
+const MAX_PREALLOC: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct DecodeConfig {
@@ -54,7 +56,7 @@ impl DecodeConfig {
     }
     #[must_use]
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
-        self.max_depth = max_depth;
+        self.max_depth = max_depth.min(MAX_DEPTH_LIMIT);
         self
     }
 }
@@ -108,6 +110,8 @@ pub enum DecodeError {
     },
     #[error("FLOAT_EXT legacy ASCII float parse failed at offset {offset}")]
     LegacyFloatParseFailed { offset: usize },
+    #[error("{trailing} trailing bytes after the term at offset {offset}")]
+    TrailingBytes { trailing: usize, offset: usize },
 }
 
 impl DecodeError {
@@ -124,7 +128,69 @@ impl DecodeError {
             Self::MaxDepthExceeded { .. } => "max_depth_exceeded",
             Self::AtomInvalidUtf8 { .. } => "atom_invalid_utf8",
             Self::LegacyFloatParseFailed { .. } => "legacy_float_parse_failed",
+            Self::TrailingBytes { .. } => "trailing_bytes",
         }
+    }
+}
+
+pub(crate) trait Sink {
+    type Out;
+    type Map;
+    type Error: From<DecodeError>;
+
+    fn integer(n: i32) -> Self::Out;
+    fn float(f: f64) -> Result<Self::Out, Self::Error>;
+    fn atom(name: String) -> Self::Out;
+    fn big(sign: bool, digits: &[u8]) -> Result<Self::Out, Self::Error>;
+    fn binary(bytes: &[u8]) -> Result<Self::Out, Self::Error>;
+    fn tuple(elems: Vec<Self::Out>) -> Self::Out;
+    fn list(elems: Vec<Self::Out>) -> Self::Out;
+    fn map_begin(capacity: usize) -> Self::Map;
+    fn map_insert(map: &mut Self::Map, key: Self::Out, value: Self::Out)
+    -> Result<(), Self::Error>;
+    fn map_end(map: Self::Map) -> Self::Out;
+}
+
+struct TermSink;
+
+impl Sink for TermSink {
+    type Out = Term;
+    type Map = Vec<(Term, Term)>;
+    type Error = DecodeError;
+
+    fn integer(n: i32) -> Term {
+        Term::Integer(n)
+    }
+    fn float(f: f64) -> Result<Term, DecodeError> {
+        Ok(Term::Float(f))
+    }
+    fn atom(name: String) -> Term {
+        Term::Atom(name)
+    }
+    fn big(sign: bool, digits: &[u8]) -> Result<Term, DecodeError> {
+        Ok(Term::Big {
+            sign,
+            digits: digits.to_vec(),
+        })
+    }
+    fn binary(bytes: &[u8]) -> Result<Term, DecodeError> {
+        Ok(Term::Binary(bytes.to_vec()))
+    }
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term::Tuple(elems)
+    }
+    fn list(elems: Vec<Term>) -> Term {
+        Term::List(elems)
+    }
+    fn map_begin(capacity: usize) -> Vec<(Term, Term)> {
+        Vec::with_capacity(capacity)
+    }
+    fn map_insert(map: &mut Vec<(Term, Term)>, key: Term, value: Term) -> Result<(), DecodeError> {
+        map.push((key, value));
+        Ok(())
+    }
+    fn map_end(map: Vec<(Term, Term)>) -> Term {
+        Term::Map(map)
     }
 }
 
@@ -133,27 +199,51 @@ pub fn decode(bytes: &[u8]) -> Result<(Term, usize), DecodeError> {
 }
 
 pub fn decode_with(bytes: &[u8], cfg: &DecodeConfig) -> Result<(Term, usize), DecodeError> {
+    decode_root::<TermSink>(bytes, cfg)
+}
+
+pub(crate) fn decode_root<S: Sink>(
+    bytes: &[u8],
+    cfg: &DecodeConfig,
+) -> Result<(S::Out, usize), S::Error> {
     let mut reader = Reader::new(bytes, cfg);
     let version = reader.read_u8()?;
     if version != VERSION_BYTE {
-        return Err(DecodeError::BadVersion { found: version });
+        return Err(DecodeError::BadVersion { found: version }.into());
     }
-    let term = decode_term(&mut reader, 0)?;
+    let term = decode_term::<S>(&mut reader, 0)?;
     Ok((term, reader.offset))
+}
+
+pub(crate) fn decode_root_exact<S: Sink>(
+    bytes: &[u8],
+    cfg: &DecodeConfig,
+) -> Result<S::Out, S::Error> {
+    let (out, consumed) = decode_root::<S>(bytes, cfg)?;
+    if consumed != bytes.len() {
+        return Err(DecodeError::TrailingBytes {
+            trailing: bytes.len() - consumed,
+            offset: consumed,
+        }
+        .into());
+    }
+    Ok(out)
 }
 
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
-    cfg: &'a DecodeConfig,
+    max_depth: u32,
+    big_digit_ceiling: u32,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], cfg: &'a DecodeConfig) -> Self {
+    fn new(bytes: &'a [u8], cfg: &DecodeConfig) -> Self {
         Self {
             bytes,
             offset: 0,
-            cfg,
+            max_depth: cfg.max_depth.min(MAX_DEPTH_LIMIT),
+            big_digit_ceiling: cfg.big_digit_ceiling,
         }
     }
 
@@ -173,47 +263,34 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let mut arr = [0u8; N];
+        arr.copy_from_slice(self.read_bytes(N)?);
+        Ok(arr)
+    }
+
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        self.require(1)?;
-        let b = self.bytes[self.offset];
-        self.offset += 1;
-        Ok(b)
+        Ok(self.read_array::<1>()?[0])
     }
 
     fn read_u16_be(&mut self) -> Result<u16, DecodeError> {
-        self.require(2)?;
-        let arr: [u8; 2] = self.bytes[self.offset..self.offset + 2]
-            .try_into()
-            .expect("require(2) succeeded above");
-        self.offset += 2;
-        Ok(u16::from_be_bytes(arr))
+        Ok(u16::from_be_bytes(self.read_array()?))
     }
 
     fn read_u32_be(&mut self) -> Result<u32, DecodeError> {
-        self.require(4)?;
-        let arr: [u8; 4] = self.bytes[self.offset..self.offset + 4]
-            .try_into()
-            .expect("require(4) succeeded above");
-        self.offset += 4;
-        Ok(u32::from_be_bytes(arr))
+        Ok(u32::from_be_bytes(self.read_array()?))
+    }
+
+    fn read_len_u32(&mut self) -> Result<usize, DecodeError> {
+        Ok(self.read_u32_be()? as usize)
     }
 
     fn read_i32_be(&mut self) -> Result<i32, DecodeError> {
-        self.require(4)?;
-        let arr: [u8; 4] = self.bytes[self.offset..self.offset + 4]
-            .try_into()
-            .expect("require(4) succeeded above");
-        self.offset += 4;
-        Ok(i32::from_be_bytes(arr))
+        Ok(i32::from_be_bytes(self.read_array()?))
     }
 
     fn read_u64_be(&mut self) -> Result<u64, DecodeError> {
-        self.require(8)?;
-        let arr: [u8; 8] = self.bytes[self.offset..self.offset + 8]
-            .try_into()
-            .expect("require(8) succeeded above");
-        self.offset += 8;
-        Ok(u64::from_be_bytes(arr))
+        Ok(u64::from_be_bytes(self.read_array()?))
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
@@ -224,149 +301,119 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode_term(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
-    if depth > reader.cfg.max_depth {
+fn decode_term<S: Sink>(reader: &mut Reader, depth: u32) -> Result<S::Out, S::Error> {
+    if depth > reader.max_depth {
         return Err(DecodeError::MaxDepthExceeded {
             depth,
-            ceiling: reader.cfg.max_depth,
+            ceiling: reader.max_depth,
             offset: reader.offset,
-        });
+        }
+        .into());
     }
     let tag_offset = reader.offset;
     let tag = reader.read_u8()?;
     match tag {
-        NEW_FLOAT_EXT => decode_new_float(reader),
-        SMALL_INTEGER_EXT => decode_small_integer(reader),
-        INTEGER_EXT => decode_integer(reader),
-        FLOAT_EXT => decode_legacy_float(reader, tag_offset),
-        ATOM_EXT => decode_atom_latin1_long(reader),
-        SMALL_TUPLE_EXT => decode_small_tuple(reader, depth),
-        LARGE_TUPLE_EXT => decode_large_tuple(reader, depth),
-        NIL_EXT => Ok(Term::List(Vec::new())),
-        STRING_EXT => decode_string_ext(reader),
-        LIST_EXT => decode_list(reader, depth),
-        BINARY_EXT => decode_binary(reader),
-        SMALL_BIG_EXT => decode_small_big(reader, tag_offset),
-        LARGE_BIG_EXT => decode_large_big(reader, tag_offset),
-        SMALL_ATOM_EXT => decode_small_atom_latin1(reader),
-        MAP_EXT => decode_map(reader, depth),
-        ATOM_UTF8_EXT => decode_atom_utf8(reader),
-        SMALL_ATOM_UTF8_EXT => decode_small_atom_utf8(reader),
-        COMPRESSED => Err(DecodeError::CompressedNotSupported { offset: tag_offset }),
-        BIT_BINARY_EXT => Err(DecodeError::BitBinaryNotSupported { offset: tag_offset }),
+        NEW_FLOAT_EXT => S::float(f64::from_bits(reader.read_u64_be()?)),
+        SMALL_INTEGER_EXT => Ok(S::integer(i32::from(reader.read_u8()?))),
+        INTEGER_EXT => Ok(S::integer(reader.read_i32_be()?)),
+        FLOAT_EXT => S::float(decode_legacy_float(reader, tag_offset)?),
+        ATOM_EXT | SMALL_ATOM_EXT | ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT => {
+            Ok(S::atom(decode_atom(reader, tag)?))
+        }
+        SMALL_TUPLE_EXT => {
+            let arity = usize::from(reader.read_u8()?);
+            decode_tuple::<S>(reader, arity, depth)
+        }
+        LARGE_TUPLE_EXT => {
+            let arity = reader.read_len_u32()?;
+            decode_tuple::<S>(reader, arity, depth)
+        }
+        NIL_EXT => Ok(S::list(Vec::new())),
+        STRING_EXT => decode_string_ext::<S>(reader),
+        LIST_EXT => decode_list::<S>(reader, depth),
+        BINARY_EXT => {
+            let len = reader.read_len_u32()?;
+            S::binary(reader.read_bytes(len)?)
+        }
+        SMALL_BIG_EXT => {
+            let n = u32::from(reader.read_u8()?);
+            decode_big::<S>(reader, n, tag_offset)
+        }
+        LARGE_BIG_EXT => {
+            let n = reader.read_u32_be()?;
+            decode_big::<S>(reader, n, tag_offset)
+        }
+        MAP_EXT => decode_map::<S>(reader, depth),
+        COMPRESSED => Err(DecodeError::CompressedNotSupported { offset: tag_offset }.into()),
+        BIT_BINARY_EXT => Err(DecodeError::BitBinaryNotSupported { offset: tag_offset }.into()),
         REFERENCE_EXT | PORT_EXT | PID_EXT | NEW_FUN_EXT | EXPORT_EXT | NEW_REFERENCE_EXT
         | FUN_EXT => Err(DecodeError::ErlangRuntimeTermNotSupported {
             tag,
             offset: tag_offset,
-        }),
+        }
+        .into()),
         _ => Err(DecodeError::UnknownTag {
             tag,
             offset: tag_offset,
-        }),
+        }
+        .into()),
     }
 }
 
-fn decode_new_float(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let bits = reader.read_u64_be()?;
-    Ok(Term::Float(f64::from_bits(bits)))
-}
-
-fn decode_small_integer(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let n = reader.read_u8()?;
-    Ok(Term::Integer(i32::from(n)))
-}
-
-fn decode_integer(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let n = reader.read_i32_be()?;
-    Ok(Term::Integer(n))
-}
-
-fn decode_legacy_float(reader: &mut Reader, tag_offset: usize) -> Result<Term, DecodeError> {
+fn decode_legacy_float(reader: &mut Reader, tag_offset: usize) -> Result<f64, DecodeError> {
     let bytes = reader.read_bytes(31)?;
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let prefix = &bytes[..end];
-    let s = core::str::from_utf8(prefix)
-        .map_err(|_| DecodeError::LegacyFloatParseFailed { offset: tag_offset })?;
-    s.trim()
-        .parse::<f64>()
-        .map(Term::Float)
-        .map_err(|_| DecodeError::LegacyFloatParseFailed { offset: tag_offset })
+    core::str::from_utf8(&bytes[..end])
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .ok_or(DecodeError::LegacyFloatParseFailed { offset: tag_offset })
 }
 
-fn decode_atom_latin1_long(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let len = usize::from(reader.read_u16_be()?);
-    let bytes = reader.read_bytes(len)?;
-    Ok(Term::Atom(latin1_to_string(bytes)))
-}
-
-fn decode_small_atom_latin1(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let len = usize::from(reader.read_u8()?);
-    let bytes = reader.read_bytes(len)?;
-    Ok(Term::Atom(latin1_to_string(bytes)))
-}
-
-fn decode_atom_utf8(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let len = usize::from(reader.read_u16_be()?);
+fn decode_atom(reader: &mut Reader, tag: u8) -> Result<String, DecodeError> {
+    let len = match tag {
+        ATOM_EXT | ATOM_UTF8_EXT => usize::from(reader.read_u16_be()?),
+        _ => usize::from(reader.read_u8()?),
+    };
     let payload_offset = reader.offset;
     let bytes = reader.read_bytes(len)?;
-    let s = core::str::from_utf8(bytes).map_err(|source| DecodeError::AtomInvalidUtf8 {
-        offset: payload_offset,
-        source,
-    })?;
-    Ok(Term::Atom(s.to_string()))
+    if matches!(tag, ATOM_EXT | SMALL_ATOM_EXT) {
+        return Ok(bytes.iter().map(|&b| char::from(b)).collect());
+    }
+    core::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|source| DecodeError::AtomInvalidUtf8 {
+            offset: payload_offset,
+            source,
+        })
 }
 
-fn decode_small_atom_utf8(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let len = usize::from(reader.read_u8()?);
-    let payload_offset = reader.offset;
-    let bytes = reader.read_bytes(len)?;
-    let s = core::str::from_utf8(bytes).map_err(|source| DecodeError::AtomInvalidUtf8 {
-        offset: payload_offset,
-        source,
-    })?;
-    Ok(Term::Atom(s.to_string()))
-}
-
-fn latin1_to_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| char::from(b)).collect()
-}
-
-fn decode_small_tuple(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
-    let arity = usize::from(reader.read_u8()?);
-    decode_tuple_elements(reader, arity, depth)
-}
-
-fn decode_large_tuple(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
-    let arity = reader.read_u32_be()? as usize;
-    decode_tuple_elements(reader, arity, depth)
-}
-
-fn decode_tuple_elements(
+fn decode_tuple<S: Sink>(
     reader: &mut Reader,
     arity: usize,
     depth: u32,
-) -> Result<Term, DecodeError> {
-    let cap = arity.min(reader.remaining());
-    let mut elems = Vec::with_capacity(cap);
+) -> Result<S::Out, S::Error> {
+    reader.require(arity)?;
+    let mut elems = Vec::with_capacity(arity.min(MAX_PREALLOC));
     for _ in 0..arity {
-        elems.push(decode_term(reader, depth + 1)?);
+        elems.push(decode_term::<S>(reader, depth + 1)?);
     }
-    Ok(Term::Tuple(elems))
+    Ok(S::tuple(elems))
 }
 
-fn decode_string_ext(reader: &mut Reader) -> Result<Term, DecodeError> {
+fn decode_string_ext<S: Sink>(reader: &mut Reader) -> Result<S::Out, S::Error> {
     let len = usize::from(reader.read_u16_be()?);
     let bytes = reader.read_bytes(len)?;
-    let elems: Vec<Term> = bytes.iter().map(|&b| Term::Integer(i32::from(b))).collect();
-    Ok(Term::List(elems))
+    Ok(S::list(
+        bytes.iter().map(|&b| S::integer(i32::from(b))).collect(),
+    ))
 }
 
-fn decode_list(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
-    let arity = reader.read_u32_be()? as usize;
-    let cap = arity.min(reader.remaining());
-    let mut elems = Vec::with_capacity(cap);
+fn decode_list<S: Sink>(reader: &mut Reader, depth: u32) -> Result<S::Out, S::Error> {
+    let arity = reader.read_len_u32()?;
+    reader.require(arity.saturating_add(1))?;
+    let mut elems = Vec::with_capacity(arity.min(MAX_PREALLOC));
     for _ in 0..arity {
-        elems.push(decode_term(reader, depth + 1)?);
+        elems.push(decode_term::<S>(reader, depth + 1)?);
     }
     let tail_offset = reader.offset;
     let tail_tag = reader.read_u8()?;
@@ -374,65 +421,35 @@ fn decode_list(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
         return Err(DecodeError::ImproperList {
             tail_tag,
             offset: tail_offset,
-        });
+        }
+        .into());
     }
-    Ok(Term::List(elems))
+    Ok(S::list(elems))
 }
 
-fn decode_binary(reader: &mut Reader) -> Result<Term, DecodeError> {
-    let len = reader.read_u32_be()? as usize;
-    let bytes = reader.read_bytes(len)?;
-    Ok(Term::Binary(bytes.to_vec()))
-}
-
-fn decode_small_big(reader: &mut Reader, tag_offset: usize) -> Result<Term, DecodeError> {
-    let n = u32::from(reader.read_u8()?);
-    if n > reader.cfg.big_digit_ceiling {
+fn decode_big<S: Sink>(reader: &mut Reader, n: u32, tag_offset: usize) -> Result<S::Out, S::Error> {
+    if n > reader.big_digit_ceiling {
         return Err(DecodeError::BigDigitCeilingExceeded {
             declared: n,
-            ceiling: reader.cfg.big_digit_ceiling,
+            ceiling: reader.big_digit_ceiling,
             offset: tag_offset,
-        });
+        }
+        .into());
     }
-    let needed = 1usize.saturating_add(n as usize);
-    reader.require(needed)?;
-    let sign_byte = reader.read_u8()?;
-    let sign = sign_byte != 0;
-    let digits_slice = reader.read_bytes(n as usize)?;
-    Ok(Term::Big {
-        sign,
-        digits: digits_slice.to_vec(),
-    })
+    let n = n as usize;
+    reader.require(n.saturating_add(1))?;
+    let sign = reader.read_u8()? != 0;
+    S::big(sign, reader.read_bytes(n)?)
 }
 
-fn decode_large_big(reader: &mut Reader, tag_offset: usize) -> Result<Term, DecodeError> {
-    let n = reader.read_u32_be()?;
-    if n > reader.cfg.big_digit_ceiling {
-        return Err(DecodeError::BigDigitCeilingExceeded {
-            declared: n,
-            ceiling: reader.cfg.big_digit_ceiling,
-            offset: tag_offset,
-        });
-    }
-    let needed = 1usize.saturating_add(n as usize);
-    reader.require(needed)?;
-    let sign_byte = reader.read_u8()?;
-    let sign = sign_byte != 0;
-    let digits_slice = reader.read_bytes(n as usize)?;
-    Ok(Term::Big {
-        sign,
-        digits: digits_slice.to_vec(),
-    })
-}
-
-fn decode_map(reader: &mut Reader, depth: u32) -> Result<Term, DecodeError> {
-    let arity = reader.read_u32_be()? as usize;
-    let cap = arity.min(reader.remaining() / 2);
-    let mut entries = Vec::with_capacity(cap);
+fn decode_map<S: Sink>(reader: &mut Reader, depth: u32) -> Result<S::Out, S::Error> {
+    let arity = reader.read_len_u32()?;
+    reader.require(arity.saturating_mul(2))?;
+    let mut map = S::map_begin(arity.min(MAX_PREALLOC));
     for _ in 0..arity {
-        let k = decode_term(reader, depth + 1)?;
-        let v = decode_term(reader, depth + 1)?;
-        entries.push((k, v));
+        let key = decode_term::<S>(reader, depth + 1)?;
+        let value = decode_term::<S>(reader, depth + 1)?;
+        S::map_insert(&mut map, key, value)?;
     }
-    Ok(Term::Map(entries))
+    Ok(S::map_end(map))
 }
