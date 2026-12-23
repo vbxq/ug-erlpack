@@ -25,7 +25,10 @@ fn nested_lists(depth: usize) -> Vec<u8> {
 
 #[test]
 fn decodes_tuples_exactly_at_max_depth() {
-    let cfg = DecodeConfig::default().with_max_depth(4);
+    let cfg = DecodeConfig {
+        max_depth: 4,
+        ..DecodeConfig::default()
+    };
     let payload = nested_tuples(4);
     let (term, consumed) =
         decode_with(&payload, &cfg).expect("leaf at depth 4 must decode with max_depth 4");
@@ -45,7 +48,10 @@ fn decodes_tuples_exactly_at_max_depth() {
 
 #[test]
 fn rejects_tuples_over_max_depth() {
-    let cfg = DecodeConfig::default().with_max_depth(4);
+    let cfg = DecodeConfig {
+        max_depth: 4,
+        ..DecodeConfig::default()
+    };
     let err = decode_with(&nested_tuples(5), &cfg)
         .expect_err("leaf at depth 5 must be refused with max_depth 4");
     assert!(
@@ -63,7 +69,10 @@ fn rejects_tuples_over_max_depth() {
 
 #[test]
 fn rejects_lists_over_max_depth() {
-    let cfg = DecodeConfig::default().with_max_depth(4);
+    let cfg = DecodeConfig {
+        max_depth: 4,
+        ..DecodeConfig::default()
+    };
     let err = decode_with(&nested_lists(5), &cfg)
         .expect_err("list depth 5 must be refused with max_depth 4");
     assert!(

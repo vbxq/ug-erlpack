@@ -49,16 +49,6 @@ impl DecodeConfig {
     pub fn new() -> Self {
         Self::default()
     }
-    #[must_use]
-    pub fn with_big_digit_ceiling(mut self, max_bytes: u32) -> Self {
-        self.big_digit_ceiling = max_bytes;
-        self
-    }
-    #[must_use]
-    pub fn with_max_depth(mut self, max_depth: u32) -> Self {
-        self.max_depth = max_depth.min(MAX_DEPTH_LIMIT);
-        self
-    }
 }
 
 impl Default for DecodeConfig {

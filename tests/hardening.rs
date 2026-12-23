@@ -144,7 +144,10 @@ fn default_config_refuses_bigs_wider_than_eight_bytes() {
 
 #[test]
 fn wide_bigs_never_reach_a_decimal_conversion() {
-    let cfg = DecodeConfig::default().with_big_digit_ceiling(64);
+    let cfg = DecodeConfig {
+        big_digit_ceiling: 64,
+        ..DecodeConfig::default()
+    };
     let (term, _) = decode_with(&big_list(1, 64), &cfg).expect("ceiling raised to 64");
     let err = to_value(&term).expect_err("a 64 byte big has no JSON form");
     assert!(
@@ -230,10 +233,6 @@ fn nested_tuples(depth: usize) -> Vec<u8> {
 
 #[test]
 fn max_depth_cannot_be_raised_past_the_hard_limit() {
-    assert_eq!(
-        DecodeConfig::default().with_max_depth(u32::MAX).max_depth,
-        MAX_DEPTH_LIMIT
-    );
     let cfg = DecodeConfig {
         big_digit_ceiling: 8,
         max_depth: u32::MAX,

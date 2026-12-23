@@ -115,7 +115,10 @@ fn unexpected_eof_mid_integer() {
 
 #[test]
 fn big_digit_ceiling_exceeded_large_big() {
-    let cfg = DecodeConfig::default().with_big_digit_ceiling(8);
+    let cfg = DecodeConfig {
+        big_digit_ceiling: 8,
+        ..DecodeConfig::default()
+    };
     let bytes = [131u8, 111, 0, 0, 0, 64];
     let err = decode_with(&bytes, &cfg).expect_err("should reject oversized big");
     assert_eq!(err.kind_str(), "big_digit_ceiling_exceeded");
@@ -135,7 +138,10 @@ fn big_digit_ceiling_exceeded_large_big() {
 
 #[test]
 fn big_digit_ceiling_exceeded_small_big() {
-    let cfg = DecodeConfig::default().with_big_digit_ceiling(8);
+    let cfg = DecodeConfig {
+        big_digit_ceiling: 8,
+        ..DecodeConfig::default()
+    };
     let bytes = [131u8, 110, 10];
     let err = decode_with(&bytes, &cfg).expect_err("should reject oversized small-big");
     assert_eq!(err.kind_str(), "big_digit_ceiling_exceeded");
@@ -155,7 +161,10 @@ fn big_digit_ceiling_exceeded_small_big() {
 
 #[test]
 fn big_digit_ceiling_before_eof_check() {
-    let cfg = DecodeConfig::default().with_big_digit_ceiling(8);
+    let cfg = DecodeConfig {
+        big_digit_ceiling: 8,
+        ..DecodeConfig::default()
+    };
     let bytes = [131u8, 111, 0, 0, 0, 64];
     let err = decode_with(&bytes, &cfg).expect_err("should reject by ceiling first");
     assert_eq!(
